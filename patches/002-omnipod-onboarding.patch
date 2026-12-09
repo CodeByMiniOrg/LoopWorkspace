@@ -1,5 +1,5 @@
 diff --git a/OmnipodKit/OmnipodKit/PumpManagerUI/ViewControllers/OmniUICoordinator.swift b/OmnipodKit/OmnipodKit/PumpManagerUI/ViewControllers/OmniUICoordinator.swift
-index c87c613..c4e5466 100644
+index 256620b..047c58e 100644
 --- a/OmnipodKit/OmnipodKit/PumpManagerUI/ViewControllers/OmniUICoordinator.swift
 +++ b/OmnipodKit/OmnipodKit/PumpManagerUI/ViewControllers/OmniUICoordinator.swift
 @@ -59,11 +59,11 @@ enum OmniUIScreen {
@@ -16,16 +16,18 @@ index c87c613..c4e5466 100644
          case .checkInsertedCannula:
              return .setupComplete
          case .setupComplete:
-@@ -497,12 +497,7 @@ class OmniUICoordinator: UINavigationController, PumpManagerOnboarding, CompletionNotifying {
+@@ -499,14 +499,7 @@ class OmniUICoordinator: UINavigationController, PumpManagerOnboarding, Completi
          if pumpManager.state.podState?.needsCommsRecovery == true {
              return .pendingCommandRecovery
          } else if pumpManager.podCommState == .activating {
--            if pumpManager.state.podState?.readyForCannulaInsertion == true && pumpManager.podAttachmentConfirmed {
+-            if pumpManager.podAttachmentConfirmed {
 -                return .insertCannula
--            } else {
--                assert(pumpManager.podType != unknownOmnipodType)
--                return .pairAndPrime // need to finish the priming
 -            }
+-            if pumpManager.state.podState?.readyForCannulaInsertion == true {
+-                return .confirmAttachment
+-            }
+-            // already paired, but need to finish the priming
+-            return .pairAndPrime
 +            return .insertCannula
          } else if !pumpManager.isOnboarded {
              if !pumpManager.initialConfigurationCompleted {
