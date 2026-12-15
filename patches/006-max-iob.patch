@@ -476,17 +476,17 @@ index 8cae2925..665f2a1b 100644
              settings.carbRatioSchedule = therapySettings.carbRatioSchedule
              settings.insulinSensitivitySchedule = therapySettings.insulinSensitivitySchedule
 diff --git a/Loop/Loop/Managers/SettingsManager.swift b/Loop/Loop/Managers/SettingsManager.swift
-index caab4dff..46b02d05 100644
+index caab4dff..740b790f 100644
 --- a/Loop/Loop/Managers/SettingsManager.swift
 +++ b/Loop/Loop/Managers/SettingsManager.swift
-@@ -112,6 +112,7 @@ class SettingsManager {
+@@ -111,6 +111,7 @@ class SettingsManager {
+                 preMealTargetRange: settings.preMealTargetRange,
                  overridePresets: settings.overridePresets,
                  maximumBasalRatePerHour: settings.maximumBasalRatePerHour,
-                 maximumBolus: settings.maximumBolus,
 +                maximumActiveInsulin: settings.maximumActiveInsulin,
+                 maximumBolus: settings.maximumBolus,
                  suspendThreshold: settings.suspendThreshold,
                  automaticDosingStrategy: settings.automaticDosingStrategy,
-                 defaultRapidActingModel: settings.defaultRapidActingModel?.presetForRapidActingInsulin)
 @@ -130,6 +131,7 @@ class SettingsManager {
                                overridePresets: newLoopSettings.overridePresets,
                                maximumBasalRatePerHour: newLoopSettings.maximumBasalRatePerHour,
@@ -503,14 +503,14 @@ index caab4dff..46b02d05 100644
                  suspendThreshold: settings.suspendThreshold,
                  insulinSensitivitySchedule: settings.insulinSensitivitySchedule,
                  carbRatioSchedule: settings.carbRatioSchedule,
-@@ -327,6 +330,7 @@ extension SettingsManager {
+@@ -326,6 +329,7 @@ extension SettingsManager {
+                 settings.glucoseTargetRangeSchedule = newValue.glucoseTargetRangeSchedule
                  settings.preMealTargetRange = newValue.correctionRangeOverrides?.preMeal
                  settings.suspendThreshold = newValue.suspendThreshold
-                 settings.maximumBolus = newValue.maximumBolus
 +                settings.maximumActiveInsulin = newValue.maximumActiveInsulin
+                 settings.maximumBolus = newValue.maximumBolus
                  settings.maximumBasalRatePerHour = newValue.maximumBasalRatePerHour
                  settings.overridePresets = newValue.overridePresets ?? []
-             }
 diff --git a/Loop/Loop/Models/SetupChange.swift b/Loop/Loop/Models/SetupChange.swift
 index af71fa67..f1b1dc29 100644
 --- a/Loop/Loop/Models/SetupChange.swift
@@ -549,7 +549,7 @@ index 25fa7222..4aca14e0 100644
          ].joined(separator: "\n\n")
      }
 diff --git a/Loop/LoopCore/LoopSettings.swift b/Loop/LoopCore/LoopSettings.swift
-index 43d1afa9..a9f042d2 100644
+index 43d1afa9..52d8cb89 100644
 --- a/Loop/LoopCore/LoopSettings.swift
 +++ b/Loop/LoopCore/LoopSettings.swift
 @@ -38,6 +38,9 @@ public struct LoopSettings: Equatable {
@@ -562,22 +562,22 @@ index 43d1afa9..a9f042d2 100644
      public var suspendThreshold: GlucoseThreshold? = nil
      
      public var automaticDosingStrategy: AutomaticDosingStrategy = .tempBasalOnly
-@@ -58,6 +61,7 @@ public struct LoopSettings: Equatable {
+@@ -57,6 +60,7 @@ public struct LoopSettings: Equatable {
+         preMealTargetRange: ClosedRange<LoopQuantity>? = nil,
          overridePresets: [TemporaryPreset]? = nil,
          maximumBasalRatePerHour: Double? = nil,
-         maximumBolus: Double? = nil,
 +        maximumActiveInsulin: Double? = nil,
+         maximumBolus: Double? = nil,
          suspendThreshold: GlucoseThreshold? = nil,
          automaticDosingStrategy: AutomaticDosingStrategy = .tempBasalOnly,
-         defaultRapidActingModel: ExponentialInsulinModelPreset? = nil
-@@ -71,6 +75,7 @@ public struct LoopSettings: Equatable {
+@@ -70,6 +74,7 @@ public struct LoopSettings: Equatable {
+         self.preMealTargetRange = preMealTargetRange
          self.overridePresets = overridePresets ?? []
          self.maximumBasalRatePerHour = maximumBasalRatePerHour
-         self.maximumBolus = maximumBolus
 +        self.maximumActiveInsulin = maximumActiveInsulin
+         self.maximumBolus = maximumBolus
          self.suspendThreshold = suspendThreshold
          self.automaticDosingStrategy = automaticDosingStrategy
-         self.defaultRapidActingModel = defaultRapidActingModel
 @@ -117,6 +122,8 @@ extension LoopSettings: RawRepresentable {
  
          self.maximumBolus = rawValue["maximumBolus"] as? Double
