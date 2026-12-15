@@ -1,0 +1,610 @@
+# ============================================================================
+# max_iob
+#
+# Adds Maximum IOB to Therapy Settings > Delivery Limits: the most insulin on
+# board that Loop's automatic dosing builds up to, with temp basals and
+# automatic boluses alike. Boluses you deliver yourself are not limited.
+#
+# Loop dev already caps automatic dosing at twice Maximum Bolus, through
+# LoopAlgorithm's maxActiveInsulinMultiplier input (nil means 2). The patch
+# only fills that input, with Maximum IOB / Maximum Bolus, so LoopAlgorithm is
+# untouched. Leaving Maximum IOB unset keeps stock behavior, and "Use 2 x
+# Maximum Bolus" in the editor clears it again.
+#
+# The value is kept with the other delivery limits in the settings history
+# (StoredSettings), so the limit in effect at any time is known. It is not
+# sent to the pump: Delivery Limits keeps it across the pump sync.
+# Guardrail: 0.5 to 100 U in 0.5 U steps, recommended 1x to 4x Maximum Bolus.
+#
+# For LoopWorkspace dev (LoopAlgorithm based). Touches Loop and LoopKit.
+# It does not apply on main, where the cap is computed in LoopDataManager.
+# ============================================================================
+diff --git a/LoopKit/LoopKit/DeliveryLimits.swift b/LoopKit/LoopKit/DeliveryLimits.swift
+index c3c67b91..7cd4bf9c 100644
+--- a/LoopKit/LoopKit/DeliveryLimits.swift
++++ b/LoopKit/LoopKit/DeliveryLimits.swift
+@@ -11,14 +11,16 @@ public struct DeliveryLimits: Equatable {
+     public enum Setting: Equatable {
+         case maximumBasalRate
+         case maximumBolus
++        case maximumActiveInsulin
+     }
+ 
+     private var settings: [Setting: LoopQuantity]
+ 
+-    public init(maximumBasalRate: LoopQuantity?, maximumBolus: LoopQuantity?) {
++    public init(maximumBasalRate: LoopQuantity?, maximumBolus: LoopQuantity?, maximumActiveInsulin: LoopQuantity? = nil) {
+         settings = [:]
+         settings[.maximumBasalRate] = maximumBasalRate
+         settings[.maximumBolus] = maximumBolus
++        settings[.maximumActiveInsulin] = maximumActiveInsulin
+     }
+ 
+     public var maximumBasalRate: LoopQuantity? {
+@@ -30,6 +32,12 @@ public struct DeliveryLimits: Equatable {
+         get { settings[.maximumBolus] }
+         set { settings[.maximumBolus] = newValue }
+     }
++
++    /// The most active insulin automatic dosing may build up to; nil means twice Maximum Bolus.
++    public var maximumActiveInsulin: LoopQuantity? {
++        get { settings[.maximumActiveInsulin] }
++        set { settings[.maximumActiveInsulin] = newValue }
++    }
+ }
+ 
+ public extension DeliveryLimits.Setting {
+@@ -40,6 +48,8 @@ public extension DeliveryLimits.Setting {
+             return LocalizedString("Maximum Basal Rate", comment: "Title text for maximum basal rate configuration")
+         case .maximumBolus:
+             return LocalizedString("Maximum Bolus", comment: "Title text for maximum bolus configuration")
++        case .maximumActiveInsulin:
++            return LocalizedString("Maximum IOB", comment: "Title text for maximum active insulin (IOB) configuration")
+         }
+     }
+     
+@@ -49,6 +59,8 @@ public extension DeliveryLimits.Setting {
+             return String(format: LocalizedString("Maximum Basal Rate is the automatically adjusted basal rate that %1$@ is allowed to enact to help reach your Correction Range.", comment: "Descriptive text for maximum basal rate (1: app name)"), appName)
+         case .maximumBolus:
+             return String(format: LocalizedString("Maximum Bolus is the highest bolus amount that you will allow %1$@ to recommend at one time to cover carbs or bring down high glucose.", comment: "Descriptive text for maximum bolus (1: app name)"), appName)
++        case .maximumActiveInsulin:
++            return String(format: LocalizedString("Maximum IOB is the most insulin on board that %1$@ will build up with automatic temp basals and automatic boluses. Boluses you deliver yourself are not limited. When it is not set, %1$@ uses twice your Maximum Bolus.", comment: "Descriptive text for maximum active insulin (IOB) (1: app name)"), appName)
+         }
+     }
+ }
+diff --git a/LoopKit/LoopKit/Extensions/Guardrail+Settings.swift b/LoopKit/LoopKit/Extensions/Guardrail+Settings.swift
+index d4c16f0a..9e7d6cf4 100644
+--- a/LoopKit/LoopKit/Extensions/Guardrail+Settings.swift
++++ b/LoopKit/LoopKit/Extensions/Guardrail+Settings.swift
+@@ -180,4 +180,31 @@ public extension Guardrail where Value == LoopQuantity {
+             guardrail.absoluteBounds.contains(LoopQuantity(unit: .internationalUnit, doubleValue: $0))
+         }
+     }
++
++    /// The step of the Maximum IOB picker, in units.
++    static var maximumActiveInsulinStep: Double { 0.5 }
++
++    /// Maximum IOB is recommended between one and four times Maximum Bolus, and starts at twice Maximum Bolus,
++    /// the limit automatic dosing uses when Maximum IOB is not set.
++    static func maximumActiveInsulin(maximumBolus: Double?) -> Guardrail {
++        let absoluteBounds = maximumActiveInsulinStep...100
++        guard let maximumBolus, maximumBolus > 0 else {
++            return Guardrail(absoluteBounds: absoluteBounds, recommendedBounds: absoluteBounds, unit: .internationalUnit, startingSuggestion: 10)
++        }
++        let recommendedBounds = maximumBolus.clamped(to: absoluteBounds)...(maximumBolus * 4).clamped(to: absoluteBounds)
++        let twiceMaximumBolus = ((maximumBolus * 2) / maximumActiveInsulinStep).rounded() * maximumActiveInsulinStep
++        return Guardrail(
++            absoluteBounds: absoluteBounds,
++            recommendedBounds: recommendedBounds,
++            unit: .internationalUnit,
++            startingSuggestion: twiceMaximumBolus.clamped(to: recommendedBounds)
++        )
++    }
++
++    static var selectableMaximumActiveInsulinValues: [Double] {
++        let bounds = Guardrail.maximumActiveInsulin(maximumBolus: nil).absoluteBounds
++        let lower = bounds.lowerBound.doubleValue(for: .internationalUnit)
++        let upper = bounds.upperBound.doubleValue(for: .internationalUnit)
++        return Array(stride(from: lower, through: upper, by: maximumActiveInsulinStep))
++    }
+ }
+diff --git a/LoopKit/LoopKit/SettingsStore.swift b/LoopKit/LoopKit/SettingsStore.swift
+index 9b8d922a..4ab9ea25 100644
+--- a/LoopKit/LoopKit/SettingsStore.swift
++++ b/LoopKit/LoopKit/SettingsStore.swift
+@@ -326,6 +326,8 @@ public struct StoredSettings: Equatable {
+     public var overridePresets: [TemporaryPreset]
+     public var maximumBasalRatePerHour: Double?
+     public var maximumBolus: Double?
++    /// The most active insulin automatic dosing may build up to; nil means twice `maximumBolus`.
++    public var maximumActiveInsulin: Double?
+     public var suspendThreshold: GlucoseThreshold?
+     public var deviceToken: String?
+     public var insulinType: InsulinType?
+@@ -367,6 +369,7 @@ public struct StoredSettings: Equatable {
+                 overridePresets: [TemporaryPreset] = [],
+                 maximumBasalRatePerHour: Double? = nil,
+                 maximumBolus: Double? = nil,
++                maximumActiveInsulin: Double? = nil,
+                 suspendThreshold: GlucoseThreshold? = nil,
+                 deviceToken: String? = nil,
+                 insulinType: InsulinType? = nil,
+@@ -397,6 +400,7 @@ public struct StoredSettings: Equatable {
+         self.overridePresets = overridePresets
+         self.maximumBasalRatePerHour = maximumBasalRatePerHour
+         self.maximumBolus = maximumBolus
++        self.maximumActiveInsulin = maximumActiveInsulin
+         self.suspendThreshold = suspendThreshold
+         self.deviceToken = deviceToken
+         self.insulinType = insulinType
+@@ -475,6 +479,7 @@ extension StoredSettings: Codable {
+                   overridePresets: try container.decodeIfPresent([TemporaryPreset].self, forKey: .overridePresets) ?? [],
+                   maximumBasalRatePerHour: try container.decodeIfPresent(Double.self, forKey: .maximumBasalRatePerHour),
+                   maximumBolus: try container.decodeIfPresent(Double.self, forKey: .maximumBolus),
++                  maximumActiveInsulin: try container.decodeIfPresent(Double.self, forKey: .maximumActiveInsulin),
+                   suspendThreshold: try container.decodeIfPresent(GlucoseThreshold.self, forKey: .suspendThreshold),
+                   deviceToken: try container.decodeIfPresent(String.self, forKey: .deviceToken),
+                   insulinType: try container.decodeIfPresent(InsulinType.self, forKey: .insulinType),
+@@ -510,6 +515,7 @@ extension StoredSettings: Codable {
+         try container.encodeIfPresent(overridePresets, forKey: .overridePresets)
+         try container.encodeIfPresent(maximumBasalRatePerHour, forKey: .maximumBasalRatePerHour)
+         try container.encodeIfPresent(maximumBolus, forKey: .maximumBolus)
++        try container.encodeIfPresent(maximumActiveInsulin, forKey: .maximumActiveInsulin)
+         try container.encodeIfPresent(suspendThreshold, forKey: .suspendThreshold)
+         try container.encodeIfPresent(insulinType, forKey: .insulinType)
+         try container.encodeIfPresent(deviceToken, forKey: .deviceToken)
+@@ -565,6 +571,7 @@ extension StoredSettings: Codable {
+         case preMealOverride
+         case maximumBasalRatePerHour
+         case maximumBolus
++        case maximumActiveInsulin
+         case suspendThreshold
+         case deviceToken
+         case insulinType
+@@ -918,7 +925,8 @@ extension SettingsStore {
+         return DosingLimits(
+             suspendThreshold: settings?.suspendThreshold?.quantity,
+             maxBolus: settings?.maximumBolus,
+-            maxBasalRate: settings?.maximumBasalRatePerHour)
++            maxBasalRate: settings?.maximumBasalRatePerHour,
++            maxActiveInsulin: settings?.maximumActiveInsulin)
+     }
+ }
+ 
+@@ -926,11 +934,14 @@ public struct DosingLimits {
+     public var suspendThreshold: LoopQuantity?
+     public var maxBolus: Double?
+     public var maxBasalRate: Double?
++    /// The most active insulin automatic dosing may build up to; nil means twice `maxBolus`.
++    public var maxActiveInsulin: Double?
+ 
+-    public init(suspendThreshold: LoopQuantity? = nil, maxBolus: Double? = nil, maxBasalRate: Double? = nil) {
++    public init(suspendThreshold: LoopQuantity? = nil, maxBolus: Double? = nil, maxBasalRate: Double? = nil, maxActiveInsulin: Double? = nil) {
+         self.suspendThreshold = suspendThreshold
+         self.maxBolus = maxBolus
+         self.maxBasalRate = maxBasalRate
++        self.maxActiveInsulin = maxActiveInsulin
+     }
+ }
+ 
+diff --git a/LoopKit/LoopKit/TherapySettings.swift b/LoopKit/LoopKit/TherapySettings.swift
+index 152d9291..de0a3999 100644
+--- a/LoopKit/LoopKit/TherapySettings.swift
++++ b/LoopKit/LoopKit/TherapySettings.swift
+@@ -20,6 +20,9 @@ public struct TherapySettings: Equatable {
+ 
+     public var maximumBolus: Double?
+ 
++    /// The most active insulin automatic dosing may build up to; nil means twice `maximumBolus`.
++    public var maximumActiveInsulin: Double?
++
+     public var suspendThreshold: GlucoseThreshold?
+ 
+     public var insulinSensitivitySchedule: InsulinSensitivitySchedule?
+@@ -71,6 +74,7 @@ public struct TherapySettings: Equatable {
+         overridePresets: [TemporaryPreset]? = nil,
+         maximumBasalRatePerHour: Double? = nil,
+         maximumBolus: Double? = nil,
++        maximumActiveInsulin: Double? = nil,
+         suspendThreshold: GlucoseThreshold? = nil,
+         insulinSensitivitySchedule: InsulinSensitivitySchedule? = nil,
+         carbRatioSchedule: CarbRatioSchedule? = nil,
+@@ -85,6 +89,7 @@ public struct TherapySettings: Equatable {
+         self.overridePresets = overridePresets
+         self.maximumBasalRatePerHour = maximumBasalRatePerHour
+         self.maximumBolus = maximumBolus
++        self.maximumActiveInsulin = maximumActiveInsulin
+         self.suspendThreshold = suspendThreshold
+         self.insulinSensitivitySchedule = insulinSensitivitySchedule
+         self.carbRatioSchedule = carbRatioSchedule
+@@ -104,6 +109,7 @@ extension TherapySettings: Codable {
+         let correctionRangeOverrides = try container.decodeIfPresent(CorrectionRangeOverrides.self, forKey: .correctionRangeOverrides)
+         let maximumBasalRatePerHour = try container.decodeIfPresent(Double.self, forKey: .maximumBasalRatePerHour)
+         let maximumBolus = try container.decodeIfPresent(Double.self, forKey: .maximumBolus)
++        let maximumActiveInsulin = try container.decodeIfPresent(Double.self, forKey: .maximumActiveInsulin)
+         let suspendThreshold = try container.decodeIfPresent(GlucoseThreshold.self, forKey: .suspendThreshold)
+         let insulinSensitivitySchedule = try container.decodeIfPresent(InsulinSensitivitySchedule.self, forKey: .insulinSensitivitySchedule)
+         let carbRatioSchedule = try container.decodeIfPresent(CarbRatioSchedule.self, forKey: .carbRatioSchedule)
+@@ -117,6 +123,7 @@ extension TherapySettings: Codable {
+                   correctionRangeOverrides: correctionRangeOverrides,
+                   maximumBasalRatePerHour: maximumBasalRatePerHour,
+                   maximumBolus: maximumBolus,
++                  maximumActiveInsulin: maximumActiveInsulin,
+                   suspendThreshold: suspendThreshold,
+                   insulinSensitivitySchedule: insulinSensitivitySchedule,
+                   carbRatioSchedule: carbRatioSchedule,
+@@ -133,6 +140,7 @@ extension TherapySettings: Codable {
+         try container.encodeIfPresent(correctionRangeOverrides, forKey: .correctionRangeOverrides)
+         try container.encodeIfPresent(maximumBasalRatePerHour, forKey: .maximumBasalRatePerHour)
+         try container.encodeIfPresent(maximumBolus, forKey: .maximumBolus)
++        try container.encodeIfPresent(maximumActiveInsulin, forKey: .maximumActiveInsulin)
+         try container.encodeIfPresent(suspendThreshold, forKey: .suspendThreshold)
+         try container.encodeIfPresent(insulinSensitivitySchedule, forKey: .insulinSensitivitySchedule)
+         try container.encodeIfPresent(carbRatioSchedule, forKey: .carbRatioSchedule)
+@@ -148,6 +156,7 @@ extension TherapySettings: Codable {
+         case correctionRangeOverrides
+         case maximumBasalRatePerHour
+         case maximumBolus
++        case maximumActiveInsulin
+         case suspendThreshold
+         case insulinSensitivitySchedule
+         case carbRatioSchedule
+diff --git a/LoopKit/LoopKitUI/ViewModels/TherapySettingsViewModel.swift b/LoopKit/LoopKitUI/ViewModels/TherapySettingsViewModel.swift
+index 1480bd44..9c6eb501 100644
+--- a/LoopKit/LoopKitUI/ViewModels/TherapySettingsViewModel.swift
++++ b/LoopKit/LoopKitUI/ViewModels/TherapySettingsViewModel.swift
+@@ -49,7 +49,8 @@ public class TherapySettingsViewModel {
+ 
+     var deliveryLimits: DeliveryLimits {
+         return DeliveryLimits(maximumBasalRate: therapySettings.maximumBasalRatePerHour.map { LoopQuantity(unit: .internationalUnitsPerHour, doubleValue: $0) },
+-                              maximumBolus: therapySettings.maximumBolus.map { LoopQuantity(unit: .internationalUnit, doubleValue: $0) } )
++                              maximumBolus: therapySettings.maximumBolus.map { LoopQuantity(unit: .internationalUnit, doubleValue: $0) },
++                              maximumActiveInsulin: therapySettings.maximumActiveInsulin.map { LoopQuantity(unit: .internationalUnit, doubleValue: $0) } )
+     }
+ 
+     var suspendThreshold: GlucoseThreshold? {
+@@ -206,6 +207,7 @@ extension TherapySettingsViewModel {
+         guard canSave() else { return }
+         therapySettings.maximumBasalRatePerHour = limits.maximumBasalRate?.doubleValue(for: .internationalUnitsPerHour)
+         therapySettings.maximumBolus = limits.maximumBolus?.doubleValue(for: .internationalUnit)
++        therapySettings.maximumActiveInsulin = limits.maximumActiveInsulin?.doubleValue(for: .internationalUnit)
+         delegate?.saveCompletion(therapySettings: therapySettings)
+     }
+     
+diff --git a/LoopKit/LoopKitUI/Views/Settings Editors/DeliveryLimitsEditor.swift b/LoopKit/LoopKitUI/Views/Settings Editors/DeliveryLimitsEditor.swift
+index e2aa09e6..95501386 100644
+--- a/LoopKit/LoopKitUI/Views/Settings Editors/DeliveryLimitsEditor.swift	
++++ b/LoopKit/LoopKitUI/Views/Settings Editors/DeliveryLimitsEditor.swift	
+@@ -79,9 +79,13 @@ public struct DeliveryLimitsEditor: View {
+         let maxBolus = therapySettingsViewModel.therapySettings.maximumBolus.map {
+             LoopQuantity(unit: .internationalUnit, doubleValue: $0)
+         }
++
++        let maxActiveInsulin = therapySettingsViewModel.therapySettings.maximumActiveInsulin.map {
++            LoopQuantity(unit: .internationalUnit, doubleValue: $0)
++        }
+         
+         self.init(
+-            value: DeliveryLimits(maximumBasalRate: maxBasal, maximumBolus: maxBolus),
++            value: DeliveryLimits(maximumBasalRate: maxBasal, maximumBolus: maxBolus, maximumActiveInsulin: maxActiveInsulin),
+             supportedBasalRates: therapySettingsViewModel.pumpSupportedIncrements()?.basalRates ?? [],
+             scheduledBasalRange: therapySettingsViewModel.therapySettings.basalRateSchedule?.valueRange(),
+             supportedMaximumBolusVolumes: therapySettingsViewModel.pumpSupportedIncrements()?.maximumBolusVolumes ?? [],
+@@ -145,6 +149,10 @@ public struct DeliveryLimitsEditor: View {
+                     maximumBasalRateCard
+                 }
+                 maximumBolusCard
++                // Onboarding hands on only the pump's limits, so Maximum IOB is set from Settings.
++                if mode == .settings {
++                    maximumActiveInsulinCard
++                }
+             },
+             actionAreaContent: {
+                 instructionalContentIfNecessary
+@@ -281,6 +289,68 @@ public struct DeliveryLimitsEditor: View {
+             )
+         }
+     }
++
++    var maximumActiveInsulinGuardrail: Guardrail<LoopQuantity> {
++        return Guardrail.maximumActiveInsulin(maximumBolus: value.maximumBolus?.doubleValue(for: .internationalUnit))
++    }
++
++    var maximumActiveInsulinCard: Card {
++        Card {
++            SettingDescription(text: Text(DeliveryLimits.Setting.maximumActiveInsulin.localizedDescriptiveText(appName: appName)),
++                               informationalContent: { TherapySetting.deliveryLimits.helpScreen() })
++            ExpandableSetting(
++                isEditing: Binding(
++                    get: { self.settingBeingEdited == .maximumActiveInsulin },
++                    set: { isEditing in
++                        withAnimation {
++                            self.settingBeingEdited = isEditing ? .maximumActiveInsulin : nil
++                        }
++                    }
++                ),
++                leadingValueContent: {
++                    Text(DeliveryLimits.Setting.maximumActiveInsulin.title).accessibilityIdentifier("text_MaximumActiveInsulinLimit")
++                },
++                trailingValueContent: {
++                    GuardrailConstrainedQuantityView(
++                        value: value.maximumActiveInsulin,
++                        unit: .internationalUnit,
++                        guardrail: maximumActiveInsulinGuardrail,
++                        isEditing: settingBeingEdited == .maximumActiveInsulin,
++                        forceDisableAnimations: true
++                    )
++                },
++                expandedContent: {
++                    VStack {
++                        FractionalQuantityPicker(
++                            value: Binding(
++                                get: { self.value.maximumActiveInsulin ?? self.maximumActiveInsulinGuardrail.startingSuggestion ?? self.maximumActiveInsulinGuardrail.recommendedBounds.upperBound },
++                                set: { newValue in
++                                    withAnimation {
++                                        self.value.maximumActiveInsulin = newValue
++                                    }
++                                }
++                            ),
++                            unit: .internationalUnit,
++                            guardrail: self.maximumActiveInsulinGuardrail,
++                            selectableValues: Guardrail.selectableMaximumActiveInsulinValues,
++                            usageContext: .independent
++                        )
++                        .accessibility(identifier: "max_active_insulin_picker")
++
++                        if value.maximumActiveInsulin != nil {
++                            Button(LocalizedString("Use 2 × Maximum Bolus", comment: "Button title to clear Maximum IOB so twice Maximum Bolus is used")) {
++                                withAnimation {
++                                    self.value.maximumActiveInsulin = nil
++                                    self.settingBeingEdited = nil
++                                }
++                            }
++                            .accessibility(identifier: "max_active_insulin_clear")
++                        }
++                    }
++                }
++            )
++        }
++    }
+     
+     private var instructionalContentIfNecessary: some View {
+         return Group {
+@@ -325,6 +395,13 @@ public struct DeliveryLimitsEditor: View {
+             crossedThresholds[.maximumBolus] = threshold
+         }
+ 
++        switch value.maximumActiveInsulin.map(maximumActiveInsulinGuardrail.classification(for:)) {
++        case nil, .withinRecommendedRange:
++            break
++        case .outsideRecommendedRange(let threshold):
++            crossedThresholds[.maximumActiveInsulin] = threshold
++        }
++
+         return crossedThresholds
+     }
+ 
+@@ -353,7 +430,9 @@ public struct DeliveryLimitsEditor: View {
+         }
+         Task {
+             do {
+-                let result = try await syncDeliveryLimits(deliveryLimits)
++                var result = try await syncDeliveryLimits(deliveryLimits)
++                // Pumps sync only maximum basal rate and maximum bolus; keep Maximum IOB, which stays in the app.
++                result.maximumActiveInsulin = deliveryLimits.maximumActiveInsulin
+                 actuallySave(result)
+             } catch {
+                 Task { @MainActor in
+@@ -460,16 +539,23 @@ struct DeliveryLimitsGuardrailWarning: View {
+                 case .aboveRecommended, .aboveWarning, .maximum:
+                     title = Text(LocalizedString("High Maximum Bolus", comment: "Title text for high maximum bolus warning"))
+                 }
++            case .maximumActiveInsulin:
++                switch threshold {
++                case .minimum, .belowWarning, .belowRecommended:
++                    title = Text(LocalizedString("Low Maximum IOB", comment: "Title text for low maximum active insulin (IOB) warning"))
++                case .aboveRecommended, .aboveWarning, .maximum:
++                    title = Text(LocalizedString("High Maximum IOB", comment: "Title text for high maximum active insulin (IOB) warning"))
++                }
+             }
+ 
+             return GuardrailWarning(therapySetting: .deliveryLimits, title: title, threshold: threshold)
+-        case 2:
++        case 2, 3:
+             return GuardrailWarning(
+                 therapySetting: .deliveryLimits,
+                 title: Text(LocalizedString("Delivery Limits", comment: "Title text for crossed thresholds guardrail warning")),
+                 thresholds: Array(crossedThresholds.values))
+         default:
+-            preconditionFailure("Unreachable: only two delivery limit settings exist")
++            preconditionFailure("Unreachable: only three delivery limit settings exist")
+         }
+     }
+ }
+diff --git a/LoopKit/LoopKitUI/Views/Settings Editors/TherapySettingsView.swift b/LoopKit/LoopKitUI/Views/Settings Editors/TherapySettingsView.swift
+index c07c7923..4cd45fd4 100644
+--- a/LoopKit/LoopKitUI/Views/Settings Editors/TherapySettingsView.swift	
++++ b/LoopKit/LoopKitUI/Views/Settings Editors/TherapySettingsView.swift	
+@@ -309,6 +309,8 @@ extension TherapySettingsView {
+             }
+             SettingsDivider()
+             self.maxBolusItem
++            SettingsDivider()
++            self.maxActiveInsulinItem
+         }
+     }
+     
+@@ -350,6 +352,28 @@ extension TherapySettingsView {
+         }
+         .accessibilityElement(children: .combine)
+     }
++
++    private var maxActiveInsulinItem: some View {
++        HStack {
++            Text(DeliveryLimits.Setting.maximumActiveInsulin.title)
++            Spacer()
++            if let maximumActiveInsulin = self.viewModel.therapySettings.maximumActiveInsulin {
++                GuardrailConstrainedQuantityView(
++                    value: LoopQuantity(unit: .internationalUnit, doubleValue: maximumActiveInsulin),
++                    unit: .internationalUnit,
++                    guardrail: .maximumActiveInsulin(maximumBolus: self.viewModel.therapySettings.maximumBolus),
++                    isEditing: false,
++                    // Workaround for strange animation behavior on appearance
++                    forceDisableAnimations: true
++                ).accessibilityIdentifier("maxActiveInsulinValue")
++            } else {
++                Text(LocalizedString("2 × Maximum Bolus", comment: "Value shown for Maximum IOB when it is not set"))
++                    .foregroundColor(.secondary)
++                    .accessibilityIdentifier("maxActiveInsulinValue")
++            }
++        }
++        .accessibilityElement(children: .combine)
++    }
+         
+     private var carbRatioSection: Card {
+         card(for: .carbRatio) {
+diff --git a/Loop/Loop/Managers/DeviceDataManager.swift b/Loop/Loop/Managers/DeviceDataManager.swift
+index 8cae2925..665f2a1b 100644
+--- a/Loop/Loop/Managers/DeviceDataManager.swift
++++ b/Loop/Loop/Managers/DeviceDataManager.swift
+@@ -1402,6 +1402,7 @@ extension DeviceDataManager: TherapySettingsViewModelDelegate {
+             settings.basalRateSchedule = therapySettings.basalRateSchedule
+             settings.maximumBasalRatePerHour = therapySettings.maximumBasalRatePerHour
+             settings.maximumBolus = therapySettings.maximumBolus
++            settings.maximumActiveInsulin = therapySettings.maximumActiveInsulin
+             settings.defaultRapidActingModel = therapySettings.defaultRapidActingModel
+             settings.carbRatioSchedule = therapySettings.carbRatioSchedule
+             settings.insulinSensitivitySchedule = therapySettings.insulinSensitivitySchedule
+diff --git a/Loop/Loop/Managers/SettingsManager.swift b/Loop/Loop/Managers/SettingsManager.swift
+index caab4dff..46b02d05 100644
+--- a/Loop/Loop/Managers/SettingsManager.swift
++++ b/Loop/Loop/Managers/SettingsManager.swift
+@@ -112,6 +112,7 @@ class SettingsManager {
+                 overridePresets: settings.overridePresets,
+                 maximumBasalRatePerHour: settings.maximumBasalRatePerHour,
+                 maximumBolus: settings.maximumBolus,
++                maximumActiveInsulin: settings.maximumActiveInsulin,
+                 suspendThreshold: settings.suspendThreshold,
+                 automaticDosingStrategy: settings.automaticDosingStrategy,
+                 defaultRapidActingModel: settings.defaultRapidActingModel?.presetForRapidActingInsulin)
+@@ -130,6 +131,7 @@ class SettingsManager {
+                               overridePresets: newLoopSettings.overridePresets,
+                               maximumBasalRatePerHour: newLoopSettings.maximumBasalRatePerHour,
+                               maximumBolus: newLoopSettings.maximumBolus,
++                              maximumActiveInsulin: newLoopSettings.maximumActiveInsulin,
+                               suspendThreshold: newLoopSettings.suspendThreshold,
+                               deviceToken: deviceToken,
+                               insulinType: deviceStatusProvider?.pumpManagerStatus?.insulinType,
+@@ -309,6 +311,7 @@ extension SettingsManager {
+                 overridePresets: settings.overridePresets,
+                 maximumBasalRatePerHour: settings.maximumBasalRatePerHour,
+                 maximumBolus: settings.maximumBolus,
++                maximumActiveInsulin: settings.maximumActiveInsulin,
+                 suspendThreshold: settings.suspendThreshold,
+                 insulinSensitivitySchedule: settings.insulinSensitivitySchedule,
+                 carbRatioSchedule: settings.carbRatioSchedule,
+@@ -327,6 +330,7 @@ extension SettingsManager {
+                 settings.preMealTargetRange = newValue.correctionRangeOverrides?.preMeal
+                 settings.suspendThreshold = newValue.suspendThreshold
+                 settings.maximumBolus = newValue.maximumBolus
++                settings.maximumActiveInsulin = newValue.maximumActiveInsulin
+                 settings.maximumBasalRatePerHour = newValue.maximumBasalRatePerHour
+                 settings.overridePresets = newValue.overridePresets ?? []
+             }
+diff --git a/Loop/Loop/Models/SetupChange.swift b/Loop/Loop/Models/SetupChange.swift
+index af71fa67..f1b1dc29 100644
+--- a/Loop/Loop/Models/SetupChange.swift
++++ b/Loop/Loop/Models/SetupChange.swift
+@@ -116,7 +116,8 @@ struct SetupChange: Equatable {
+         if !sameQuantity(a.suspendThreshold?.quantity, b.suspendThreshold?.quantity) {
+             items.append(.therapySetting(.suspendThreshold))
+         }
+-        if a.maximumBasalRatePerHour != b.maximumBasalRatePerHour || a.maximumBolus != b.maximumBolus {
++        if a.maximumBasalRatePerHour != b.maximumBasalRatePerHour || a.maximumBolus != b.maximumBolus
++            || a.maximumActiveInsulin != b.maximumActiveInsulin {
+             items.append(.therapySetting(.deliveryLimits))
+         }
+         if let aType = a.insulinType, let bType = b.insulinType, aType != bType {
+diff --git a/Loop/Loop/Models/TherapySettingsTextFormatter.swift b/Loop/Loop/Models/TherapySettingsTextFormatter.swift
+index 25fa7222..4aca14e0 100644
+--- a/Loop/Loop/Models/TherapySettingsTextFormatter.swift
++++ b/Loop/Loop/Models/TherapySettingsTextFormatter.swift
+@@ -82,6 +82,9 @@ struct TherapySettingsTextFormatter {
+         let maxBolus = settings.maximumBolus.flatMap { value in
+             bolusFormatter.string(from: LoopQuantity(unit: .internationalUnit, doubleValue: value))
+         }
++        let maxActiveInsulin = settings.maximumActiveInsulin.flatMap { value in
++            bolusFormatter.string(from: LoopQuantity(unit: .internationalUnit, doubleValue: value))
++        }
+         let insulinSensitivities = settings.insulinSensitivitySchedule?.schedule(for: glucoseUnit).map { schedule in
+             scheduleRows(schedule.items) { value in
+                 let sensitivity = LoopQuantity(unit: sensitivityUnit, doubleValue: value)
+@@ -99,7 +102,7 @@ struct TherapySettingsTextFormatter {
+             section(.deliveryLimits, rows: [
+                 "\(DeliveryLimits.Setting.maximumBasalRate.title): \(maxBasal ?? unset)",
+                 "\(DeliveryLimits.Setting.maximumBolus.title): \(maxBolus ?? unset)"
+-            ]),
++            ] + (maxActiveInsulin.map { ["\(DeliveryLimits.Setting.maximumActiveInsulin.title): \($0)"] } ?? [])),
+             section(.insulinSensitivity, rows: insulinSensitivities)
+         ].joined(separator: "\n\n")
+     }
+diff --git a/Loop/LoopCore/LoopSettings.swift b/Loop/LoopCore/LoopSettings.swift
+index 43d1afa9..a9f042d2 100644
+--- a/Loop/LoopCore/LoopSettings.swift
++++ b/Loop/LoopCore/LoopSettings.swift
+@@ -38,6 +38,9 @@ public struct LoopSettings: Equatable {
+ 
+     public var maximumBolus: Double?
+ 
++    /// The most active insulin automatic dosing may build up to; nil means twice `maximumBolus`.
++    public var maximumActiveInsulin: Double?
++
+     public var suspendThreshold: GlucoseThreshold? = nil
+     
+     public var automaticDosingStrategy: AutomaticDosingStrategy = .tempBasalOnly
+@@ -58,6 +61,7 @@ public struct LoopSettings: Equatable {
+         overridePresets: [TemporaryPreset]? = nil,
+         maximumBasalRatePerHour: Double? = nil,
+         maximumBolus: Double? = nil,
++        maximumActiveInsulin: Double? = nil,
+         suspendThreshold: GlucoseThreshold? = nil,
+         automaticDosingStrategy: AutomaticDosingStrategy = .tempBasalOnly,
+         defaultRapidActingModel: ExponentialInsulinModelPreset? = nil
+@@ -71,6 +75,7 @@ public struct LoopSettings: Equatable {
+         self.overridePresets = overridePresets ?? []
+         self.maximumBasalRatePerHour = maximumBasalRatePerHour
+         self.maximumBolus = maximumBolus
++        self.maximumActiveInsulin = maximumActiveInsulin
+         self.suspendThreshold = suspendThreshold
+         self.automaticDosingStrategy = automaticDosingStrategy
+         self.defaultRapidActingModel = defaultRapidActingModel
+@@ -117,6 +122,8 @@ extension LoopSettings: RawRepresentable {
+ 
+         self.maximumBolus = rawValue["maximumBolus"] as? Double
+ 
++        self.maximumActiveInsulin = rawValue["maximumActiveInsulin"] as? Double
++
+         if let rawThreshold = rawValue["minimumBGGuard"] as? GlucoseThreshold.RawValue {
+             self.suspendThreshold = GlucoseThreshold(rawValue: rawThreshold)
+         }
+@@ -139,6 +146,7 @@ extension LoopSettings: RawRepresentable {
+         raw["preMealTargetRange"] = preMealTargetRange?.doubleRange(for: LoopSettings.codingGlucoseUnit).rawValue
+         raw["maximumBasalRatePerHour"] = maximumBasalRatePerHour
+         raw["maximumBolus"] = maximumBolus
++        raw["maximumActiveInsulin"] = maximumActiveInsulin
+         raw["minimumBGGuard"] = suspendThreshold?.rawValue
+         raw["dosingStrategy"] = automaticDosingStrategy.rawValue
+         
+diff --git a/Loop/LoopCore/Managers/LoopAlgorithmSupport.swift b/Loop/LoopCore/Managers/LoopAlgorithmSupport.swift
+index 908cd555..2aa78a3e 100644
+--- a/Loop/LoopCore/Managers/LoopAlgorithmSupport.swift
++++ b/Loop/LoopCore/Managers/LoopAlgorithmSupport.swift
+@@ -448,6 +448,8 @@ public extension StoredDataAlgorithmInput {
+             recommendationInsulinModel: AlgorithmInsulinModel(recommendationInsulinModel),
+             recommendationType: .manualBolus,
+             automaticBolusApplicationFactor: nil,
++            // LoopAlgorithm limits active insulin to maxBolus times this, twice maxBolus when nil.
++            maxActiveInsulinMultiplier: maxBolus > 0 ? dosingLimits.maxActiveInsulin.map { $0 / maxBolus } : nil,
+             experiments: experiments,
+             volatilityBaseline: volatilityBaseline,
+             slowRetrospectiveCorrectionLevel: slowRetrospectiveCorrectionLevel)
