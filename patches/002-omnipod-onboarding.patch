@@ -1,0 +1,34 @@
+diff --git a/OmnipodKit/OmnipodKit/PumpManagerUI/ViewControllers/OmniUICoordinator.swift b/OmnipodKit/OmnipodKit/PumpManagerUI/ViewControllers/OmniUICoordinator.swift
+index 256620b..047c58e 100644
+--- a/OmnipodKit/OmnipodKit/PumpManagerUI/ViewControllers/OmniUICoordinator.swift
++++ b/OmnipodKit/OmnipodKit/PumpManagerUI/ViewControllers/OmniUICoordinator.swift
+@@ -59,11 +59,11 @@ enum OmniUIScreen {
+         case .rileyLinkSetup: // will be skipped for non-Eros pods
+             return .pairAndPrime
+         case .pairAndPrime:
+-            return .confirmAttachment
++            return .insertCannula
+         case .confirmAttachment:
+             return .insertCannula
+         case .insertCannula:
+-            return .checkInsertedCannula
++            return nil
+         case .checkInsertedCannula:
+             return .setupComplete
+         case .setupComplete:
+@@ -499,14 +499,7 @@ class OmniUICoordinator: UINavigationController, PumpManagerOnboarding, Completi
+         if pumpManager.state.podState?.needsCommsRecovery == true {
+             return .pendingCommandRecovery
+         } else if pumpManager.podCommState == .activating {
+-            if pumpManager.podAttachmentConfirmed {
+-                return .insertCannula
+-            }
+-            if pumpManager.state.podState?.readyForCannulaInsertion == true {
+-                return .confirmAttachment
+-            }
+-            // already paired, but need to finish the priming
+-            return .pairAndPrime
++            return .insertCannula
+         } else if !pumpManager.isOnboarded {
+             if !pumpManager.initialConfigurationCompleted {
+                 return .firstRunScreen
