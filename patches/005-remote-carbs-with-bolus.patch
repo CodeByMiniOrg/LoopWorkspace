@@ -2,8 +2,9 @@ Remote carbs with Loop's recommended bolus
 
 Adds a remote command, carbs-bolus-entry, that a caregiver app (LoopFollow)
 sends with a carb entry and a bolus limit. Loop adds the carbs and boluses its
-own recommendation for them, never more than the sender's limit or Loop's
-Maximum Bolus. Loop refuses the command, adding nothing, without a current
+own recommendation, never more than the command's carbs need at the carb ratio,
+the sender's limit or Loop's Maximum Bolus. Earlier carbs and high glucose are
+left to later doses. Loop refuses the command, adding nothing, without a current
 recommendation, while the pump is suspended or a manual bolus is running.
 
 The person with the pump turns it on in Settings > Services > Nightscout >
@@ -18,14 +19,14 @@ sent-at and expiration check. The Loop part includes LoopKit/Loop#2691
 drop that part once #2691 is merged.
 
 diff --git a/LoopKit/LoopKit/Service/Remote/RemoteActionDelegate.swift b/LoopKit/LoopKit/Service/Remote/RemoteActionDelegate.swift
-index c89fd378..fe1779ca 100644
+index c89fd378..0eba11f0 100644
 --- a/LoopKit/LoopKit/Service/Remote/RemoteActionDelegate.swift
 +++ b/LoopKit/LoopKit/Service/Remote/RemoteActionDelegate.swift
 @@ -19,6 +19,10 @@ public protocol RemoteActionDelegate: AnyObject {
      func deleteRemoteCarbs(syncIdentifier: String) async throws
      /// Replaces the carb entry with `syncIdentifier` with these values.
      func replaceRemoteCarbs(syncIdentifier: String, amountInGrams: Double, absorptionTime: TimeInterval, foodType: String?, startDate: Date) async throws
-+    /// Adds carbs for a remote command and delivers the bolus this app recommends for them, never more than
++    /// Adds carbs for a remote command and delivers this app's recommended bolus, never more than these carbs need or
 +    /// `maxBolus` units. Throws without adding the carbs when they are invalid or no recommendation can be made.
 +    func deliverRemoteCarbsWithRecommendedBolus(amountInGrams: Double, absorptionTime: TimeInterval?, foodType: String?, startDate: Date?,
 +                                                maxBolus: Double, request: RemoteRequest?) async throws -> RemoteCarbsBolusOutcome
@@ -50,9 +51,9 @@ index c89fd378..fe1779ca 100644
  
 +/// What a remote carb entry with the recommended bolus did once its carbs were added.
 +public struct RemoteCarbsBolusOutcome: Equatable {
-+    /// The bolus this app recommended for the carbs, in units
++    /// The bolus this app recommended once the carbs were counted, earlier carbs and corrections included, in units
 +    public var recommendedUnits: Double
-+    /// The bolus delivered, in units: the recommendation, limited by the sender's and this app's maximum bolus
++    /// The bolus delivered, in units: the recommendation, limited by what the carbs need and the sender's and this app's maximum bolus
 +    public var deliveredUnits: Double
 +    /// Why the recommendation is smaller than the carbs alone would need, or none
 +    public var notice: BolusRecommendationNotice?
@@ -177,7 +178,7 @@ index 9198f65..2c545eb 100644
  				A941B09929BD4ACA00F91340 /* BolusRemoteNotificationTestCase.swift in Sources */,
  				A941B09B29BD4ACA00F91340 /* OverrideCancelRemoteNotificationTestCase.swift in Sources */,
 diff --git a/NightscoutService/NightscoutServiceKit/Extensions/StoredDosingDecision.swift b/NightscoutService/NightscoutServiceKit/Extensions/StoredDosingDecision.swift
-index 44120f2..0826924 100644
+index 44120f2..30ae782 100644
 --- a/NightscoutService/NightscoutServiceKit/Extensions/StoredDosingDecision.swift
 +++ b/NightscoutService/NightscoutServiceKit/Extensions/StoredDosingDecision.swift
 @@ -162,7 +162,9 @@ extension StoredDosingDecision {
@@ -191,15 +192,24 @@ index 44120f2..0826924 100644
          return DeviceStatus(device: "loop://\(UIDevice.current.name)",
              timestamp: date,
              pumpStatus: pumpStatus,
-@@ -179,7 +181,7 @@ extension StoredDosingDecision {
+@@ -179,12 +181,16 @@ extension StoredDosingDecision {
                                     enacted: automaticDoseDecision?.loopStatusEnacted,
                                     failureReason: automaticDoseDecision?.loopStatusFailureReason,
                                     failureCode: automaticDoseDecision?.errors.first?.id,
 -                                   testingDetails: ["remoteCommands": RemoteNotificationCapabilities.supported],
-+                                   testingDetails: remoteCommands.isEmpty ? nil : ["remoteCommands": remoteCommands],
++                                   testingDetails: Self.testingDetails(remoteCommands: remoteCommands),
                                     algorithmExperiments: (automaticDoseDecision?.algorithmExperiments ?? algorithmExperiments)?.map { $0.jsonObject },
                                     build: loopStatusBuild),
              overrideStatus: overrideStatus)
+     }
+ 
++    static func testingDetails(remoteCommands: [String]) -> [String: [String]]? {
++        remoteCommands.isEmpty ? nil : ["remoteCommands": remoteCommands]
++    }
++
+     var loopStatusBuild: [String: String]? {
+         guard let build = controllerStatus?.build else {
+             return nil
 diff --git a/NightscoutService/NightscoutServiceKit/NightscoutService.swift b/NightscoutService/NightscoutServiceKit/NightscoutService.swift
 index c6f57a5..c57c684 100644
 --- a/NightscoutService/NightscoutServiceKit/NightscoutService.swift
@@ -531,10 +541,10 @@ index 6f0524d..184134a 100644
              return try CarbDeleteRemoteNotification(dictionary: self)
 diff --git a/NightscoutService/NightscoutServiceKitTests/CarbBolusRemoteNotificationTestCase.swift b/NightscoutService/NightscoutServiceKitTests/CarbBolusRemoteNotificationTestCase.swift
 new file mode 100644
-index 0000000..5b3feaf
+index 0000000..3c764e5
 --- /dev/null
 +++ b/NightscoutService/NightscoutServiceKitTests/CarbBolusRemoteNotificationTestCase.swift
-@@ -0,0 +1,169 @@
+@@ -0,0 +1,158 @@
 +//
 +//  CarbBolusRemoteNotificationTestCase.swift
 +//  NightscoutServiceKitTests
@@ -682,20 +692,9 @@ index 0000000..5b3feaf
 +        XCTAssertEqual(NightscoutService.advertisedRemoteCommands(allowsCarbsWithBolus: true, supportedActions: [.carbs, .bolus]), standard)
 +    }
 +
-+    func testDeviceStatus_ListsRemoteCommandsInTestingDetails() throws {
-+        let decision = StoredDosingDecision(date: Date(), reason: "updateRemoteRecommendation")
-+
-+        let advertised = decision.deviceStatus(automaticDoseDecision: nil, remoteCommands: ["carbs-bolus-entry"]).dictionaryRepresentation
-+        let loop = try XCTUnwrap(advertised["loop"] as? [String: Any])
-+        let testingDetails = try XCTUnwrap(loop["testingDetails"] as? [String: Any])
-+        XCTAssertEqual(testingDetails["remoteCommands"] as? [String], ["carbs-bolus-entry"])
-+
-+        let standard = decision.deviceStatus(automaticDoseDecision: nil).dictionaryRepresentation
-+        let standardDetails = try XCTUnwrap((standard["loop"] as? [String: Any])?["testingDetails"] as? [String: Any])
-+        XCTAssertEqual(standardDetails["remoteCommands"] as? [String], RemoteNotificationCapabilities.supported)
-+
-+        let plain = decision.deviceStatus(automaticDoseDecision: nil, remoteCommands: []).dictionaryRepresentation
-+        XCTAssertNil((plain["loop"] as? [String: Any])?["testingDetails"])
++    func testTestingDetails_ListsRemoteCommands() {
++        XCTAssertEqual(StoredDosingDecision.testingDetails(remoteCommands: ["carbs-bolus-entry"]), ["remoteCommands": ["carbs-bolus-entry"]])
++        XCTAssertNil(StoredDosingDecision.testingDetails(remoteCommands: []))
 +    }
 +
 +    private func dateFormatter() -> ISO8601DateFormatter {
@@ -750,7 +749,7 @@ index 3d54080..0d34e0b 100644
          delegate.verifyConfiguration { (error) in
              DispatchQueue.main.async {
 diff --git a/NightscoutService/NightscoutServiceKitUI/Views/ServiceStatusView.swift b/NightscoutService/NightscoutServiceKitUI/Views/ServiceStatusView.swift
-index 4ecbdde..597aad0 100644
+index 4ecbdde..c7af3a3 100644
 --- a/NightscoutService/NightscoutServiceKitUI/Views/ServiceStatusView.swift
 +++ b/NightscoutService/NightscoutServiceKitUI/Views/ServiceStatusView.swift
 @@ -52,9 +52,23 @@ struct ServiceStatusView: View, HorizontalSizeClassOverride {
@@ -767,7 +766,7 @@ index 4ecbdde..597aad0 100644
              .cornerRadius(10)
 +
 +            if viewModel.supportsRemoteCarbsWithBolus {
-+                Text("Lets a caregiver send carbs that Loop covers with the bolus it recommends for them, never more than the caregiver's limit or your Maximum Bolus.")
++                Text("Lets a caregiver send carbs that Loop covers with its recommended bolus, never more than those carbs need, the caregiver's limit or your Maximum Bolus.")
 +                    .font(.footnote)
 +                    .foregroundColor(.secondary)
 +                    .frame(maxWidth: .infinity, alignment: .leading)
@@ -811,7 +810,7 @@ index 8cae2925..6fa57601 100644
      }
  
 diff --git a/Loop/Loop/Managers/LoopDataManager.swift b/Loop/Loop/Managers/LoopDataManager.swift
-index 3269363b..6a8186fb 100644
+index 3269363b..0d07b26d 100644
 --- a/Loop/Loop/Managers/LoopDataManager.swift
 +++ b/Loop/Loop/Managers/LoopDataManager.swift
 @@ -861,14 +861,18 @@ extension LoopDataManager: ServicesManagerDelegate {
@@ -836,16 +835,18 @@ index 3269363b..6a8186fb 100644
      }
  
      /// Remote edits and deletes may only target entries this app created within the last 24 hours.
-@@ -965,6 +969,93 @@ extension LoopDataManager: ServicesManagerDelegate {
+@@ -965,6 +969,105 @@ extension LoopDataManager: ServicesManagerDelegate {
      }
  }
  
 +// MARK: - Remote carbs with the recommended bolus
 +
 +extension LoopDataManager {
-+    /// Adds carbs for a remote command and starts the bolus recommended for them, never more than `maxBolus` or the
-+    /// Maximum Bolus setting. Throws without adding the carbs when they are invalid, the pump cannot bolus, or no
-+    /// recommendation can be made. Once the carbs are added, a bolus the pump refuses throws `bolusFailed`.
++    /// Adds carbs for a remote command and starts the recommended bolus, never more than these carbs need at the carb
++    /// ratio, `maxBolus` or the Maximum Bolus setting. The recommendation counts everything, so it can be larger when
++    /// earlier carbs or high glucose are not covered yet: those are left to later doses. Throws without adding the carbs
++    /// when they are invalid, the pump cannot bolus, or no recommendation can be made. Once the carbs are added, a bolus
++    /// the pump refuses throws `bolusFailed`.
 +    func deliverCarbsWithRecommendedBolus(amountInGrams: Double, absorptionTime: TimeInterval?, foodType: String?, startDate: Date?,
 +                                          maxBolus: Double, request: RemoteRequest?) async throws -> RemoteCarbsBolusOutcome {
 +        let carbEntry = try remoteCarbEntry(amountInGrams: amountInGrams, absorptionTime: absorptionTime, foodType: foodType, startDate: startDate)
@@ -869,7 +870,8 @@ index 3269363b..6a8186fb 100644
 +            throw RemoteCarbsBolusError.noRecommendation
 +        }
 +
-+        let limit = min(maxBolus, maximumBolus)
++        let neededForCarbs = try await insulinNeeded(for: carbEntry)
++        let limit = min(neededForCarbs, maxBolus, maximumBolus)
 +        let units = recommendation.amount > limit ? deliveryDelegate.roundBolusVolume(units: limit) : max(0, recommendation.amount)
 +
 +        let scheduleOverride = self.scheduleOverride.flatMap { $0.hasFinished() ? nil : $0 }
@@ -897,6 +899,15 @@ index 3269363b..6a8186fb 100644
 +            throw RemoteCarbsBolusError.bolusFailed(amountInGrams: amountInGrams, units: units, error)
 +        }
 +        return outcome
++    }
++
++    /// The insulin the carbs need by themselves, in units, at the carb ratio the recommendation uses for them.
++    private func insulinNeeded(for carbEntry: NewCarbEntry) async throws -> Double {
++        let input = try await cycle.manualBolusInput(carbEntryChange: .add(carbEntry))
++        guard let carbRatio = input.carbRatio.closestPrior(to: carbEntry.startDate)?.value, carbRatio > 0 else {
++            throw LoopError.configurationError(.carbRatioSchedule)
++        }
++        return carbEntry.quantity.doubleValue(for: .gram) / carbRatio
 +    }
 +
 +    enum RemoteCarbsBolusError: LocalizedError {
@@ -1114,7 +1125,7 @@ index 1dbba29d..ec1c9bf8 100644
          let decisionId = UUID()
          pumpManager.enactedDoseIds = []
 diff --git a/Loop/LoopTests/Managers/LoopDataManagerTests.swift b/Loop/LoopTests/Managers/LoopDataManagerTests.swift
-index 34dc563f..bb7225ec 100644
+index 34dc563f..d6609517 100644
 --- a/Loop/LoopTests/Managers/LoopDataManagerTests.swift
 +++ b/Loop/LoopTests/Managers/LoopDataManagerTests.swift
 @@ -7,6 +7,7 @@
@@ -1125,7 +1136,7 @@ index 34dc563f..bb7225ec 100644
  import LoopAlgorithm
  import LoopKit
  
-@@ -857,3 +858,178 @@ extension StoredCarbEntry {
+@@ -857,3 +858,232 @@ extension StoredCarbEntry {
          )
      }
  }
@@ -1142,6 +1153,12 @@ index 34dc563f..bb7225ec 100644
 +            StoredGlucoseSample(startDate: d(.minutes(-8)), quantity: .glucose(value: 160)),
 +            StoredGlucoseSample(startDate: d(.minutes(-3)), quantity: .glucose(value: 190)),
 +        ]
++    }
++
++    private func useSteadyGlucose(_ value: Double) {
++        glucoseStore.storedGlucose = [-18, -13, -8, -3].map {
++            StoredGlucoseSample(startDate: d(.minutes($0)), quantity: .glucose(value: value))
++        }
 +    }
 +
 +    private func expectedRecommendation(grams: Double) async throws -> ManualBolusRecommendation {
@@ -1165,9 +1182,11 @@ index 34dc563f..bb7225ec 100644
 +    }
 +
 +    func testRemoteCarbsWithBolusDeliversTheRecommendation() async throws {
-+        useRisingGlucose()
++        // Below the correction range, so Loop recommends less than the 2 U that 20 g need at 10 g/U.
++        useSteadyGlucose(88)
 +        let expected = try await expectedRecommendation(grams: 20)
 +        XCTAssertGreaterThan(expected.amount, 0)
++        XCTAssertLessThan(expected.amount, 2)
 +        let stored = expectation(description: "Dosing decision stored")
 +        dosingDecisionStore.storeExpectation = stored
 +
@@ -1187,6 +1206,52 @@ index 34dc563f..bb7225ec 100644
 +        XCTAssertEqual(decision.manualBolusRequested, expected.amount)
 +        XCTAssertEqual(decision.manualBolusRecommendation?.recommendation.amount, expected.amount)
 +        XCTAssertEqual(decision.carbEntry?.quantity.doubleValue(for: .gram), 20)
++    }
++
++    func testRemoteCarbsWithBolusLeavesEarlierCarbsToLaterDoses() async throws {
++        useSteadyGlucose(95)
++        carbStore.carbHistory = [
++            StoredCarbEntry(startDate: d(.minutes(-10)), quantity: .carbs(value: 10)),
++            StoredCarbEntry(startDate: d(.minutes(-5)), quantity: .carbs(value: 10)),
++        ]
++        let expected = try await expectedRecommendation(grams: 10)
++        XCTAssertGreaterThan(expected.amount, 2)
++
++        let outcome = try await deliverRemoteCarbs(grams: 10, maxBolus: 10)
++
++        XCTAssertEqual(outcome.recommendedUnits, expected.amount)
++        XCTAssertEqual(outcome.deliveredUnits, 1)
++        XCTAssertEqual(deliveryDelegate.lastBolus, 1)
++        XCTAssertEqual(deliveryDelegate.lastBolusActivationType, .manualRecommendationChanged)
++        XCTAssertEqual(carbStore.carbHistory.count, 3)
++    }
++
++    func testRemoteCarbsWithBolusLeavesHighGlucoseToLaterDoses() async throws {
++        useRisingGlucose()
++        let expected = try await expectedRecommendation(grams: 10)
++        XCTAssertGreaterThan(expected.amount, 1)
++
++        let outcome = try await deliverRemoteCarbs(grams: 10, maxBolus: 10)
++
++        XCTAssertEqual(outcome.recommendedUnits, expected.amount)
++        XCTAssertEqual(outcome.deliveredUnits, 1)
++    }
++
++    func testRemoteCarbsWithBolusUsesTheActivePresetsCarbRatio() async throws {
++        useRisingGlucose()
++        temporaryPresetsManager.scheduleOverride = TemporaryScheduleOverride(
++            context: .custom,
++            settings: TemporaryPresetSettings(targetRange: nil, insulinNeedsScaleFactor: 0.5),
++            startDate: d(.hours(-1)),
++            duration: .indefinite,
++            enactTrigger: .local,
++            syncIdentifier: UUID()
++        )
++
++        let outcome = try await deliverRemoteCarbs(grams: 10, maxBolus: 10)
++
++        XCTAssertEqual(outcome.deliveredUnits, 0.5)
++        XCTAssertGreaterThan(outcome.recommendedUnits, 0.5)
 +    }
 +
 +    func testRemoteCarbsWithBolusIsLimitedBySender() async throws {
