@@ -178,10 +178,27 @@ index 9198f65..2c545eb 100644
  				A941B09929BD4ACA00F91340 /* BolusRemoteNotificationTestCase.swift in Sources */,
  				A941B09B29BD4ACA00F91340 /* OverrideCancelRemoteNotificationTestCase.swift in Sources */,
 diff --git a/NightscoutService/NightscoutServiceKit/Extensions/StoredDosingDecision.swift b/NightscoutService/NightscoutServiceKit/Extensions/StoredDosingDecision.swift
-index 44120f2..30ae782 100644
+index 44120f2..f486263 100644
 --- a/NightscoutService/NightscoutServiceKit/Extensions/StoredDosingDecision.swift
 +++ b/NightscoutService/NightscoutServiceKit/Extensions/StoredDosingDecision.swift
-@@ -162,7 +162,9 @@ extension StoredDosingDecision {
+@@ -10,6 +10,16 @@ import Foundation
+ import LoopKit
+ import NightscoutKit
+ 
++/// A dosing decision to upload as a device status that lists the remote commands the app accepts.
++struct DosingDecisionUpload {
++    let decision: StoredDosingDecision
++    let remoteCommands: [String]
++
++    func deviceStatus(automaticDoseDecision: StoredDosingDecision?) -> DeviceStatus {
++        decision.deviceStatus(automaticDoseDecision: automaticDoseDecision, remoteCommands: remoteCommands)
++    }
++}
++
+ extension StoredDosingDecision {
+     
+     var loopStatusIOB: IOBStatus? {
+@@ -162,7 +172,9 @@ extension StoredDosingDecision {
          return UploaderStatus(name: uploaderDevice.name, timestamp: date, battery: battery, isCharging: isCharging, timeZone: controllerTimeZone.identifier)
      }
      
@@ -192,7 +209,7 @@ index 44120f2..30ae782 100644
          return DeviceStatus(device: "loop://\(UIDevice.current.name)",
              timestamp: date,
              pumpStatus: pumpStatus,
-@@ -179,12 +181,16 @@ extension StoredDosingDecision {
+@@ -179,12 +191,16 @@ extension StoredDosingDecision {
                                     enacted: automaticDoseDecision?.loopStatusEnacted,
                                     failureReason: automaticDoseDecision?.loopStatusFailureReason,
                                     failureCode: automaticDoseDecision?.errors.first?.id,
@@ -211,7 +228,7 @@ index 44120f2..30ae782 100644
          guard let build = controllerStatus?.build else {
              return nil
 diff --git a/NightscoutService/NightscoutServiceKit/NightscoutService.swift b/NightscoutService/NightscoutServiceKit/NightscoutService.swift
-index c6f57a5..c57c684 100644
+index c6f57a5..3f26238 100644
 --- a/NightscoutService/NightscoutServiceKit/NightscoutService.swift
 +++ b/NightscoutService/NightscoutServiceKit/NightscoutService.swift
 @@ -38,6 +38,20 @@ public final class NightscoutService: Service {
@@ -261,25 +278,25 @@ index c6f57a5..c57c684 100644
          ]
          rawState["lastUploadedProfile"] = lastUploadedProfile.value
          return rawState
-@@ -293,15 +310,16 @@ extension NightscoutService: RemoteDataService {
+@@ -287,14 +304,15 @@ extension NightscoutService: RemoteDataService {
+             return
+         }
+ 
+-        var uploadPairs: [(StoredDosingDecision, StoredDosingDecision?)] = []
++        var uploadPairs: [(DosingDecisionUpload, StoredDosingDecision?)] = []
++        let remoteCommands = advertisedRemoteCommands
+ 
+         for decision in stored {
              switch decision.reason {
              case "loop":
                  lastDosingDecisionForAutomaticDose = decision
 -            case "updateRemoteRecommendation", "normalBolus", "simpleBolus", "watchBolus":
+-                uploadPairs.append((decision, lastDosingDecisionForAutomaticDose))
 +            case "updateRemoteRecommendation", "normalBolus", "simpleBolus", "watchBolus", "remoteBolus":
-                 uploadPairs.append((decision, lastDosingDecisionForAutomaticDose))
++                uploadPairs.append((DosingDecisionUpload(decision: decision, remoteCommands: remoteCommands), lastDosingDecisionForAutomaticDose))
              default:
                  break
              }
-         }
- 
-+        let remoteCommands = advertisedRemoteCommands
-         let statuses = uploadPairs.map { (decision, automaticDoseDecision) in
--            return decision.deviceStatus(automaticDoseDecision: automaticDoseDecision)
-+            return decision.deviceStatus(automaticDoseDecision: automaticDoseDecision, remoteCommands: remoteCommands)
-         }
- 
-         guard statuses.count > 0 else {
 @@ -571,6 +589,26 @@ extension NightscoutService: RemoteCommandSourceV1Delegate {
                  )
                  success = true
@@ -1125,7 +1142,7 @@ index 1dbba29d..ec1c9bf8 100644
          let decisionId = UUID()
          pumpManager.enactedDoseIds = []
 diff --git a/Loop/LoopTests/Managers/LoopDataManagerTests.swift b/Loop/LoopTests/Managers/LoopDataManagerTests.swift
-index 34dc563f..d6609517 100644
+index 34dc563f..27caef0b 100644
 --- a/Loop/LoopTests/Managers/LoopDataManagerTests.swift
 +++ b/Loop/LoopTests/Managers/LoopDataManagerTests.swift
 @@ -7,6 +7,7 @@
@@ -1136,7 +1153,7 @@ index 34dc563f..d6609517 100644
  import LoopAlgorithm
  import LoopKit
  
-@@ -857,3 +858,232 @@ extension StoredCarbEntry {
+@@ -857,3 +858,239 @@ extension StoredCarbEntry {
          )
      }
  }
@@ -1167,6 +1184,17 @@ index 34dc563f..d6609517 100644
 +        return try XCTUnwrap(recommendation)
 +    }
 +
++    /// The decision is stored in a task of its own, and Loop stores its updated recommendation around the same time.
++    private func storedRemoteBolusDecision() async throws -> StoredDosingDecision {
++        for _ in 0..<200 {
++            if let decision = dosingDecisionStore.dosingDecisions.first(where: { $0.reason == "remoteBolus" }) {
++                return decision
++            }
++            try await Task.sleep(for: .milliseconds(10))
++        }
++        return try XCTUnwrap(nil, "No remote bolus decision stored")
++    }
++
 +    private func setManualBolusInProgress() {
 +        let dose = DoseEntry(type: .bolus, startDate: d(.minutes(-1)), value: 2, unit: .units, automatic: false)
 +        deliveryDelegate.pumpManagerStatus = PumpManagerStatus(
@@ -1187,8 +1215,6 @@ index 34dc563f..d6609517 100644
 +        let expected = try await expectedRecommendation(grams: 20)
 +        XCTAssertGreaterThan(expected.amount, 0)
 +        XCTAssertLessThan(expected.amount, 2)
-+        let stored = expectation(description: "Dosing decision stored")
-+        dosingDecisionStore.storeExpectation = stored
 +
 +        let outcome = try await deliverRemoteCarbs(grams: 20, maxBolus: 10)
 +
@@ -1199,9 +1225,7 @@ index 34dc563f..d6609517 100644
 +        XCTAssertEqual(deliveryDelegate.lastBolusMetadata?.origin, .remote)
 +        XCTAssertEqual(deliveryDelegate.lastBolusMetadata?.remoteRequest?.requester, "LoopFollow")
 +
-+        await fulfillment(of: [stored], timeout: 2)
-+        let decision = try XCTUnwrap(dosingDecisionStore.dosingDecisions.last)
-+        XCTAssertEqual(decision.reason, "remoteBolus")
++        let decision = try await storedRemoteBolusDecision()
 +        XCTAssertEqual(decision.id, deliveryDelegate.lastBolusMetadata?.decisionId)
 +        XCTAssertEqual(decision.manualBolusRequested, expected.amount)
 +        XCTAssertEqual(decision.manualBolusRecommendation?.recommendation.amount, expected.amount)
