@@ -6,14 +6,14 @@ months, for a visit to the care team. LoopFollow and Trio make the same
 report. It reads Loop's own stores, so it works without Nightscout.
 
 The report comes from https://github.com/codebymini/AIDReportKit, added to
-Loop.xcodeproj as a Swift package pinned to commit e6d3e0c. To move to a newer
+Loop.xcodeproj as a Swift package pinned to commit b258786. To move to a newer
 version, change that revision. Package.resolved is left alone: Xcode adds the
 package to it when it resolves packages.
 
 Made against LoopWorkspace dev b5bcc62 (Loop 85558f84) with 002-007 applied.
 
 diff --git a/Loop/Loop.xcodeproj/project.pbxproj b/Loop/Loop.xcodeproj/project.pbxproj
-index 59cf5345..a492b473 100644
+index 59cf5345..79cb3abc 100644
 --- a/Loop/Loop.xcodeproj/project.pbxproj
 +++ b/Loop/Loop.xcodeproj/project.pbxproj
 @@ -247,6 +247,7 @@
@@ -124,7 +124,7 @@ index 59cf5345..a492b473 100644
 +			repositoryURL = "https://github.com/codebymini/AIDReportKit.git";
 +			requirement = {
 +				kind = revision;
-+				revision = e6d3e0c0530828711424e64b6968b245cdeeb1d8;
++				revision = b25878693c6dc4b859e4cf3b392cf122bbe98f32;
 +			};
 +		};
  		C1735B1C2A0809830082BB8A /* XCRemoteSwiftPackageReference "ZIPFoundation" */ = {
